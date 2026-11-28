@@ -18,43 +18,72 @@ function crc32(bytes) {
 }
 
 function validatePng(bytes) {
+  const report = {};
+  if (!bytes.subarray(0, 8).equals(pngSignature)) {
+    throw new Error("Invalid PNG signature or truncated PNG");
+  }
+  report.signature = "PNG signature: OK";
+
+  let offset = 8;
+  let chunkCount = 0;
+  let dimensions;
+  let iendPresent = false;
+  while (offset + 12 <= bytes.length) {
+    const dataLength = bytes.readUInt32BE(offset);
+    const chunkEnd = offset + 12 + dataLength;
+    if (chunkEnd > bytes.length) {
+      throw new Error("Truncated PNG chunk");
+    }
+
+    const type = bytes.toString("ascii", offset + 4, offset + 8);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + dataLength;
+    if (chunkCount === 0 && (type !== "IHDR" || dataLength !== 13)) {
+      throw new Error("PNG must start with a valid IHDR chunk");
+    }
+    if (crc32(bytes.subarray(offset + 4, dataEnd)) !== bytes.readUInt32BE(dataEnd)) {
+      throw new Error(`Invalid PNG ${type} checksum`);
+    }
+    chunkCount += 1;
+
+    if (type === "IHDR") {
+      const width = bytes.readUInt32BE(dataStart);
+      const height = bytes.readUInt32BE(dataStart + 4);
+      if (width === 0 || height === 0 || width > 1024 || height > 1024) {
+        throw new Error("PNG dimensions must be between 1 and 1024 pixels");
+      }
+      dimensions = { width, height };
+      report.dimensions = `IHDR dimensions: ${width}x${height} (within 1024x1024 limit)`;
+    }
+    if (type === "IEND") {
+      if (dataLength !== 0 || chunkEnd !== bytes.length) {
+        throw new Error("PNG IEND must be empty and end the file");
+      }
+      iendPresent = true;
+      offset = chunkEnd;
+      break;
+    }
+    offset = chunkEnd;
+  }
+
+  if (offset !== bytes.length || !dimensions) {
+    throw new Error("PNG is incomplete or missing IHDR");
+  }
+  report.chunkCrcs = `Per-chunk CRC32 verification: OK (${chunkCount} chunks)`;
+  if (!iendPresent) {
+    throw new Error("PNG is missing a valid IEND chunk");
+  }
+  report.iend = "IEND present: OK";
   if (bytes.length > 1048576) {
     throw new Error("PNG exceeds 1048576 bytes");
   }
-  if (bytes.length < 45 || !bytes.subarray(0, 8).equals(pngSignature)) {
-    throw new Error("Invalid PNG signature or truncated PNG");
-  }
-
-  const ihdrLength = bytes.readUInt32BE(8);
-  if (ihdrLength !== 13 || bytes.toString("ascii", 12, 16) !== "IHDR") {
-    throw new Error("PNG must start with a valid IHDR chunk");
-  }
-  const ihdrCrc = bytes.readUInt32BE(29);
-  if (crc32(bytes.subarray(12, 29)) !== ihdrCrc) {
-    throw new Error("Invalid PNG IHDR checksum");
-  }
-  const width = bytes.readUInt32BE(16);
-  const height = bytes.readUInt32BE(20);
-  if (width === 0 || height === 0 || width > 1024 || height > 1024) {
-    throw new Error("PNG dimensions must be between 1 and 1024 pixels");
-  }
-
-  const iendOffset = bytes.length - 12;
-  if (
-    iendOffset < 33 ||
-    bytes.readUInt32BE(iendOffset) !== 0 ||
-    bytes.toString("ascii", iendOffset + 4, iendOffset + 8) !== "IEND" ||
-    crc32(bytes.subarray(iendOffset + 4, iendOffset + 8)) !==
-      bytes.readUInt32BE(iendOffset + 8)
-  ) {
-    throw new Error("PNG does not end with a valid IEND chunk");
-  }
-  return { width, height };
+  report.size = `File size within limit: OK (${bytes.length} bytes)`;
+  return { dimensions, report };
 }
 
 const sourcePath = fileURLToPath(new URL("./entry.png", import.meta.url));
 const source = await readFile(sourcePath);
-const dimensions = validatePng(source);
+const { dimensions, report } = validatePng(source);
 const sourceHash = createHash("sha256").update(source).digest("hex");
 const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 const outputPath = join(outputDir, "entry.png");
@@ -67,5 +96,9 @@ const outputHash = createHash("sha256").update(output).digest("hex");
 if (outputHash !== sourceHash) {
   throw new Error("Output PNG sha256 does not match the source");
 }
+report.outputHash = "Output sha256 matches source: OK";
 
-console.log(`${outputHash} ${output.length} bytes ${dimensions.width}x${dimensions.height}`);
+for (const result of Object.values(report)) {
+  console.log(result);
+}
+console.log(`sha256: ${outputHash}`);
